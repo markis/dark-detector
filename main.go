@@ -1,7 +1,10 @@
+// Command dark-detector estimates ambient light from a camera snapshot and
+// publishes it to MQTT as a Home Assistant illuminance sensor.
 package main
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
@@ -15,6 +18,15 @@ import (
 
 func main() {
 	log.SetFlags(log.Ldate | log.Ltime)
+	if err := run(); err != nil {
+		log.Printf("Error occurred, shutting down: %v", err)
+		os.Exit(1)
+	}
+}
+
+// run wires everything together; returning (instead of log.Fatal/os.Exit)
+// lets the deferred cancel, Disconnect and ticker.Stop run on every path.
+func run() error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -25,13 +37,13 @@ func main() {
 
 	cfg, err := config.Load()
 	if err != nil {
-		log.Fatalf("Failed to get config: %v", err)
+		return fmt.Errorf("failed to get config: %w", err)
 	}
 
 	processor := image.NewProcessor(cfg)
 	publisher := mqtt.NewPublisher(cfg)
 	if err := publisher.Connect(ctx); err != nil {
-		log.Fatalf("Failed to connect to MQTT broker: %v", err)
+		return fmt.Errorf("failed to connect to MQTT broker: %w", err)
 	}
 	defer publisher.Disconnect()
 	ticker := time.NewTicker(time.Duration(cfg.Interval) * time.Second)
@@ -43,13 +55,12 @@ func main() {
 	// Handle shutdown gracefully
 	select {
 	case err := <-errChan:
-		log.Printf("Error occurred, shutting down: %v", err)
-		cancel()
-		os.Exit(1)
+		return err
 	case sig := <-sigChan:
 		log.Printf("Received signal %v, shutting down gracefully", sig)
 		cancel()
 		log.Println("Shutdown complete")
+		return nil
 	}
 }
 

@@ -1,17 +1,23 @@
+// Package config loads dark-detector settings from the environment.
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
 	"strings"
 )
 
+// ErrMissingEnv reports a required environment variable that is not set.
+var ErrMissingEnv = errors.New("environment variable is not set")
+
 // Config holds the configuration for the application.
 type Config struct {
-	Interval                 int
-	ImageURL                 string
-	ImageCrop                *[]int
+	Interval int
+	ImageURL string
+	// ImageCrop is nil when IMAGE_CROP is unset (no cropping).
+	ImageCrop                []int
 	MQTTHost                 string
 	MQTTTopic                string
 	MQTTClientID             string
@@ -41,14 +47,14 @@ func Load() (*Config, error) {
 
 	interval, err := strconv.Atoi(*envVars["INTERVAL"])
 	if err != nil {
-		return nil, fmt.Errorf("error parsing INTERVAL: %v", err)
+		return nil, fmt.Errorf("error parsing INTERVAL: %w", err)
 	}
 
 	mqttHost := buildMQTTHost(*envVars["MQTT_HOST"])
 
 	imageCrop, err := getImageCrop()
 	if err != nil {
-		return nil, fmt.Errorf("error parsing IMAGE_CROP: %v", err)
+		return nil, fmt.Errorf("error parsing IMAGE_CROP: %w", err)
 	}
 
 	config := &Config{
@@ -68,7 +74,8 @@ func Load() (*Config, error) {
 	return config, nil
 }
 
-func getImageCrop() (*[]int, error) {
+// getImageCrop parses IMAGE_CROP; a nil slice means no cropping.
+func getImageCrop() ([]int, error) {
 	value := os.Getenv("IMAGE_CROP")
 	if value == "" {
 		return nil, nil
@@ -79,12 +86,12 @@ func getImageCrop() (*[]int, error) {
 	for _, v := range values {
 		intVal, err := strconv.Atoi(strings.TrimSpace(v))
 		if err != nil {
-			return nil, fmt.Errorf("error parsing IMAGE_CROP value: %v", err)
+			return nil, fmt.Errorf("error parsing IMAGE_CROP value: %w", err)
 		}
 		crop = append(crop, intVal)
 	}
 
-	return &crop, nil
+	return crop, nil
 }
 
 // validateEnvVars checks if required environment variables are set and assigns them to the config struct.
@@ -93,7 +100,7 @@ func validateEnvVars(envVars map[string]*string) error {
 		if value := os.Getenv(key); value != "" {
 			envVars[key] = &value
 		} else if defaultVal == nil {
-			return fmt.Errorf("%s environment variable is not set", key)
+			return fmt.Errorf("%s: %w", key, ErrMissingEnv)
 		}
 	}
 	return nil
@@ -104,5 +111,5 @@ func buildMQTTHost(mqttHost string) string {
 	if mqttPort := os.Getenv("MQTT_PORT"); mqttPort != "" {
 		return fmt.Sprintf("%s:%s", mqttHost, mqttPort)
 	}
-	return fmt.Sprintf("%s:1883", mqttHost)
+	return mqttHost + ":1883"
 }
