@@ -50,6 +50,18 @@ The following environment variables can be used to configure the application:
    go run main.go
    ```
 
+### Checks
+
+Tool versions (Go, golangci-lint, hk) are pinned in `.config/mise.toml`, and the checks
+(golangci-lint, `go test -race`) are defined in `.config/hk.pkl`. CI runs exactly the same
+thing through the shared markis/.github hk-check workflow:
+
+```bash
+mise install            # tools at the pinned versions
+hk install              # pre-commit hook (runs the linters)
+hk check --all          # everything CI runs
+```
+
 ### Docker Deployment
 
 Build and run using Docker:
@@ -74,7 +86,7 @@ The service publishes light readings to Home Assistant via MQTT using the Home A
 - View historical light level data in Home Assistant's dashboard
 - Integrate with other Home Assistant entities and automations
 
-The sensor will appear in Home Assistant with the name specified in the `HA_NAME` environment variable (defaults to "Light Sensor").
+The sensor will appear in Home Assistant with the name specified in the `HASS_NAME` environment variable (defaults to "Light Sensor").
 
 ## Contributing
 

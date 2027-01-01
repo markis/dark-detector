@@ -1,3 +1,4 @@
+// Package image downloads camera snapshots and estimates their brightness in lux.
 package image
 
 import (
@@ -5,13 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"image"
-	"image/jpeg"
-	_ "image/png"
+	_ "image/jpeg" // register the JPEG decoder for image.Decode
+	_ "image/png"  // register the PNG decoder for image.Decode
 	"io"
 	"log"
 	"net/http"
 	"net/url"
-	"os"
 	"sync"
 	"time"
 
@@ -23,9 +23,21 @@ const (
 	cropHeight = 100
 )
 
+// Errors returned while fetching and cropping images.
+var (
+	ErrNilContext     = errors.New("nil context provided")
+	ErrUnexpectedCode = errors.New("unexpected status code")
+	ErrNilImage       = errors.New("image is nil")
+	ErrEmptyImage     = errors.New("image has no pixels")
+	ErrInvalidCrop    = errors.New("invalid crop dimensions")
+	ErrNotCroppable   = errors.New("image type does not support cropping")
+)
+
+// Processor downloads an image from a URL, optionally crops it, and
+// calculates its luminance.
 type Processor struct {
 	imageURL   string
-	imageCrop  *[]int
+	imageCrop  []int
 	httpClient *http.Client
 	bufferPool *sync.Pool
 }
@@ -47,7 +59,7 @@ func NewProcessor(cfg *config.Config) *Processor {
 			},
 		},
 		bufferPool: &sync.Pool{
-			New: func() interface{} {
+			New: func() any {
 				return make([]float64, 0, 1024) // Initial capacity for intermediate calculations
 			},
 		},
@@ -57,7 +69,7 @@ func NewProcessor(cfg *config.Config) *Processor {
 // Process processes the image from the URL and calculates its luminance in lux.
 func (p *Processor) Process(ctx context.Context) (int, error) {
 	if ctx == nil {
-		return 0, fmt.Errorf("nil context provided")
+		return 0, ErrNilContext
 	}
 
 	if _, err := url.Parse(p.imageURL); err != nil {
@@ -77,79 +89,94 @@ func (p *Processor) Process(ctx context.Context) (int, error) {
 	return luminance, nil
 }
 
-// downloadImage downloads the image from the URL and decodes it.
+// downloadImage downloads the image from the URL and decodes it, retrying
+// transient failures with exponential backoff.
 func (p *Processor) downloadImage(ctx context.Context) (image.Image, error) {
 	maxRetries := 3
 	var lastErr error
 
-	for attempt := 0; attempt < maxRetries; attempt++ {
+	for attempt := range maxRetries {
 		if attempt > 0 {
 			backoff := time.Duration(1<<attempt) * time.Second
 			log.Printf("Retry attempt %d/%d after %v", attempt+1, maxRetries, backoff)
 
 			select {
 			case <-ctx.Done():
-				return nil, ctx.Err()
+				return nil, fmt.Errorf("download canceled: %w", ctx.Err())
 			case <-time.After(backoff):
 			}
 		}
 
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.imageURL, nil)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create request: %w", err)
+		img, retry, err := p.fetchOnce(ctx)
+		if err == nil {
+			return img, nil
 		}
-
-		resp, err := p.httpClient.Do(req)
-		if err != nil {
-			lastErr = fmt.Errorf("failed to download image: %w", err)
-			continue
+		if !retry {
+			return nil, err
 		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode != http.StatusOK {
-			lastErr = fmt.Errorf("unexpected status code: %d", resp.StatusCode)
-			continue
-		}
-
-		var reader io.Reader = resp.Body
-		if resp.ContentLength > 0 {
-			reader = io.LimitReader(resp.Body, resp.ContentLength)
-		}
-
-		img, _, err := image.Decode(reader)
-		if err != nil {
-			lastErr = fmt.Errorf("failed to decode image: %w", err)
-			continue
-		}
-
-		if p.imageCrop != nil {
-			croppedImg, err := cropImage(img, *p.imageCrop)
-			if err != nil {
-				return nil, fmt.Errorf("failed to crop image: %w", err)
-			}
-			img = croppedImg
-		}
-
-		return img, nil
+		lastErr = err
 	}
 
 	return nil, fmt.Errorf("failed after %d attempts: %w", maxRetries, lastErr)
+}
+
+// fetchOnce makes a single download attempt. The response body is closed
+// before returning, so failed attempts don't hold connections open until the
+// whole retry loop ends. retry reports whether the error is worth retrying.
+func (p *Processor) fetchOnce(ctx context.Context) (image.Image, bool, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.imageURL, http.NoBody)
+	if err != nil {
+		return nil, false, fmt.Errorf("failed to create request: %w", err)
+	}
+
+	resp, err := p.httpClient.Do(req)
+	if err != nil {
+		return nil, true, fmt.Errorf("failed to download image: %w", err)
+	}
+	defer func() {
+		if cerr := resp.Body.Close(); cerr != nil {
+			log.Printf("Failed to close image response body: %v", cerr)
+		}
+	}()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, true, fmt.Errorf("%w: %d", ErrUnexpectedCode, resp.StatusCode)
+	}
+
+	var reader io.Reader = resp.Body
+	if resp.ContentLength > 0 {
+		reader = io.LimitReader(resp.Body, resp.ContentLength)
+	}
+
+	img, _, err := image.Decode(reader)
+	if err != nil {
+		return nil, true, fmt.Errorf("failed to decode image: %w", err)
+	}
+
+	if p.imageCrop != nil {
+		img, err = cropImage(img, p.imageCrop)
+		if err != nil {
+			return nil, false, fmt.Errorf("failed to crop image: %w", err)
+		}
+	}
+
+	return img, false, nil
 }
 
 // cropImage crops the image based on the provided dimensions.
 // if only 2 crop dimensions are not provided, it defaults to cropWidth and cropHeight.
 func cropImage(img image.Image, imageCrop []int) (image.Image, error) {
 	if img == nil {
-		return nil, errors.New("image is nil")
+		return nil, ErrNilImage
 	}
 
 	bounds := img.Bounds()
 	if bounds.Empty() {
-		return nil, errors.New("image has no pixels to crop")
+		return nil, fmt.Errorf("%w to crop", ErrEmptyImage)
 	}
 
 	if imageCrop == nil || (len(imageCrop) != 2 && len(imageCrop) != 4) {
-		return nil, fmt.Errorf("invalid crop dimensions: %v", imageCrop)
+		return nil, fmt.Errorf("%w: %v", ErrInvalidCrop, imageCrop)
 	}
 
 	var width, height int
@@ -167,39 +194,12 @@ func cropImage(img image.Image, imageCrop []int) (image.Image, error) {
 	y2 := min(y1+height, imgBounds.Max.Y)
 
 	newBounds := image.Rect(x1, y1, x2, y2)
-	croppedImg := img.(interface {
+	sub, ok := img.(interface {
 		SubImage(r image.Rectangle) image.Image
-	}).SubImage(newBounds)
-
-	return croppedImg, nil
-}
-
-func min(a, b int) int {
-	if a < b {
-		return a
-	} else {
-		return b
-	}
-}
-func max(a, b int) int {
-	if a > b {
-		return a
-	} else {
-		return b
-	}
-}
-
-// saveToJpgFile saves the image to a JPG file.
-func saveToJpgFile(img image.Image, filename string) error {
-	out, err := os.Create(filename)
-	if err != nil {
-		return fmt.Errorf("failed to create file: %w", err)
-	}
-	defer out.Close()
-
-	if err := jpeg.Encode(out, img, nil); err != nil {
-		return fmt.Errorf("failed to encode image: %w", err)
+	})
+	if !ok {
+		return nil, fmt.Errorf("%w: %T", ErrNotCroppable, img)
 	}
 
-	return nil
+	return sub.SubImage(newBounds), nil
 }

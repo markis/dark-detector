@@ -1,14 +1,14 @@
 package image
 
 import (
-	"errors"
+	"fmt"
 	"image"
-	_ "image/jpeg"
-	_ "image/png"
+	_ "image/jpeg" // register the JPEG decoder for image.Decode
+	_ "image/png"  // register the PNG decoder for image.Decode
 	"math"
 )
 
-// Lux calculation parameters
+// Lux calculation parameters.
 const (
 	luxScale        = 9500 // Empirical scaling factor (adjust based on calibration)
 	srgbThreshold   = 0.04045
@@ -27,7 +27,7 @@ const (
 func calcLux(img image.Image) (int, error) {
 	bounds := img.Bounds()
 	if bounds.Empty() {
-		return 0, errors.New("image has no pixels to process")
+		return 0, fmt.Errorf("%w to process", ErrEmptyImage)
 	}
 	width, height := bounds.Dx(), bounds.Dy()
 
@@ -39,8 +39,8 @@ func calcLux(img image.Image) (int, error) {
 	totalBrightness := 0.0
 	pixels := width * height
 
-	for y := 0; y < height; y++ {
-		for x := 0; x < width; x++ {
+	for y := range height {
+		for x := range width {
 			r, g, b, _ := img.At(x+bounds.Min.X, y+bounds.Min.Y).RGBA()
 			// Convert 16-bit color to linear RGB
 			rLinear := srgbToLinear(float64(r) / scale)
@@ -66,9 +66,9 @@ func calcLuxRGBA(img *image.RGBA, width, height int) (int, error) {
 		srgbToLinearLUT[i] = srgbToLinear(float64(i) / 255.0)
 	}
 
-	for y := 0; y < height; y++ {
+	for y := range height {
 		offset := y * img.Stride
-		for x := 0; x < width; x++ {
+		for x := range width {
 			i := offset + x*4
 			// Use lookup table for faster conversion
 			r := srgbToLinearLUT[img.Pix[i+0]]
